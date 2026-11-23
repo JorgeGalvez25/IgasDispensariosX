@@ -294,7 +294,8 @@ var
   Swflu       :boolean;
   EstatusAct, EstatusAnt: string;
   StFlu,PosFlu,StCiclo,CombPendiente:integer;
-  SwEspMinimoCerrar:Boolean;
+  SwEspMinimoCerrar,ReintentoFlu:Boolean;
+  HoraFlu:TDateTime;
   FlujoPorVehiculo:Boolean;
   // TipoClb 8
   ProtGilbarco: Integer;                        // proteccion 0 ninguna, 1 5 lts, 2 10 lts, 3 20 lts, 4 20 lts con curva
@@ -1529,8 +1530,10 @@ begin
         else if ss='FLUMIN' then begin
           SwAplicaCmnd:=False;
           if TabCmnd[xcmnd].SwNuevo then begin
-            if (StFlu>0) and (TipoClb<>'2') then
-              rsp:='Comandos Flu en proceso'
+            if (StFlu>0) and (TipoClb<>'2') then begin
+              rsp:='Comandos Flu en proceso';
+              SwAplicaCmnd:=True;
+            end
             else begin
               if TipoClb='1' then begin
                 SwAplicaCmnd:=True;
@@ -2671,10 +2674,12 @@ begin
     AgregaLog('Flujo original guardado Pos: '+IntToStr(xpos)+
       ' Manguera: '+IntToStr(xmang)+' Preset: '+FormatoMoneda(ValorFlujoOriginal));
 
-    if (PosFlu = xpos) and (StFlu in [1,2,11,12]) then
+    // El flujo enviado a esta posicion se reenvia a otra
+    if (PosFlu = xpos) and (StFlu in [2,12]) then
     begin
-      if StFlu in [2,12] then DetenerDespacho(xpos);
-      StFlu := 0;
+      DetenerDespacho(xpos);
+      Sleep(200);
+      StFlu := IfThen(StFlu = 2, 1, 11);
       PosFlu := 0;
     end;
     HoraPresetVehiculo := Now;
@@ -2685,7 +2690,7 @@ begin
       enviado := EnviaPresetFluAct(xpos, xmang, (80000 + xpos * 100 + xmang * 10 + flujovehiculo) / 100);
     if not enviado then
     begin
-      PasoPresetVehiculo := pvError;
+      PasoPresetVehiculo := pvCancelacion;
       Result := 'No se pudo prefijar/autorizar flujo por vehiculo';
     end;
   end;
@@ -2860,7 +2865,8 @@ begin
                       end;
                     end;
                   end;
-                1:if (stciclo=xciclo)or(Estatus>1)or(SwPreset)or(PasoPresetVehiculo in pvEnProceso) then
+                1:if (stciclo=xciclo)or(Estatus>1)or(SwPreset)or(PasoPresetVehiculo in pvEnProceso)or
+                     ((PosFlu=PosCiclo)and(StFlu in [2,12])) then
                   begin                           // ESTATUS
                     try
                       if (not swdeshabil) and ((not SinComunicacion) or (SecondsBetween(Now, HoraDesconexion) >= RandomRange(55, 65))) then
@@ -2960,6 +2966,8 @@ begin
                                 AgregaLog('Envio correcto preset flustd');
                                 StFlu:=2;
                                 PosFlu:=PosCiclo;
+                                HoraFlu:=Now;
+                                ReintentoFlu:=False;
                               end;
                             end;
                             if (Estatus=1)and(Stflu=11)and(swflu) and (FluActMang=0) and
@@ -2968,6 +2976,8 @@ begin
                                 AgregaLog('Envio correcto preset flumin');
                                 StFlu:=12;
                                 PosFlu:=PosCiclo;
+                                HoraFlu:=Now;
+                                ReintentoFlu:=False;
                               end;
                             end;
                             if (PosFlu=PosCiclo)and(stflu in[2,12])and(estatus in[2,9]) then begin // detener flu
@@ -2979,8 +2989,31 @@ begin
                                 end
                                 else begin
                                   stflu:=0;
+                                  PosFlu:=0;
                                   CombPendiente:=0;
                                 end;
+                                SwEspMinimoCerrar:=False;
+                              end;
+                            end
+                            else if (PosFlu=PosCiclo)and(stflu in[2,12])and(SecondsBetween(Now,HoraFlu)>=3) then begin
+                              // La posicion no tomo el preset en 3 s: un reintento
+                              DetenerDespacho(PosFlu);
+                              if (not ReintentoFlu) and (estatusRecibido=1) then begin
+                                Sleep(200);
+                                ReintentoFlu:=EnviaPresetFlu(PosFlu,stflu=2);
+                                if ReintentoFlu then begin
+                                  AgregaLog('Reintento preset '+IfThen(stflu=2,'flustd','flumin'));
+                                  HoraFlu:=Now;
+                                end;
+                              end
+                              else
+                                ReintentoFlu:=False;
+                              if not ReintentoFlu then begin
+                                AgregaLog('Posicion '+inttoclavenum(PosFlu,2)+' no respondio al preset '+IfThen(stflu=2,'FLUSTD','FLUMIN')+
+                                  ' CombPendiente '+IntToStr(CombPendiente));
+                                stflu:=0;
+                                PosFlu:=0;
+                                CombPendiente:=0;
                                 SwEspMinimoCerrar:=False;
                               end;
                             end;
@@ -3402,10 +3435,11 @@ begin
         if StCiclo>2 then
           StCiclo:=0;
       end;
-    // Las posiciones con flujo por vehiculo o FLUACT en proceso se consultan en cada vuelta.
+    // Las posiciones con flujo por vehiculo, FLUACT o preset FLU en proceso se consultan en cada vuelta.
     until (stciclo=TPosCarga[PosCiclo].xCiclo)or(TPosCarga[PosCiclo].Estatus>1)or
           (TPosCarga[PosCiclo].PasoPresetVehiculo in pvEnProceso)or
-          (TPosCarga[PosCiclo].FluActMang<>0);
+          (TPosCarga[PosCiclo].FluActMang<>0)or
+          ((PosFlu=PosCiclo)and(StFlu in [2,12]));
   except
     on e:Exception do begin
       AgregaLog('Error AvanzaPosCiclo: '+e.Message);
