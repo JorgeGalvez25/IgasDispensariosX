@@ -1355,6 +1355,10 @@ begin
                Totlts[2]:=StrToFloat(copy(lin,14,10))/1000;
                Totlts[3]:=StrToFloat(copy(lin,24,10))/1000;
                Totlts[4]:=StrToFloat(copy(lin,34,10))/1000;
+               if (estatus=7) and (MangActual in [1..MCxP]) and (TPos[MangActual] in [1..4]) then
+                 AgregaLog('Totales Fin de Venta Pos:'+IntToStr(xpos)+' Mang:'+IntToStr(MangActual)+
+                           ' Vol:'+FormatFloat('0.000',volumen)+' TotalAnt:'+FormatFloat('0.000',TotalLitros[MangActual])+
+                           ' TotalNvo:'+FormatFloat('0.000',TotLts[TPos[MangActual]]));
                for j:=1 to MCxP do
                  if TPos[j] in [1..4] then
                    TotalLitros[j]:=TotLts[TPos[j]];
@@ -1813,8 +1817,9 @@ begin
               SwAplicaCmnd:=True;
             end
             else with TPosCarga[xpos] do begin
-              if estatus=1 then begin
-                if (SecondsBetween(Now,HoraTotales)>10) then begin
+              if estatus in [1,7] then begin
+                // En fin de venta se leen los totales ya con la venta incluida
+                if (SecondsBetween(Now,HoraTotales)>10) or ((estatus=7) and (HoraTotales<HoraFinv)) then begin
                   SwCargaTotales:=True;
                   TabCmnd[claveCmnd].SwNuevo:=false;
                   SwAplicaCmnd:=False;
@@ -1828,7 +1833,7 @@ begin
                 end
               end
               else if (estatus = 9) and (SwError9PostVenta) then begin
-                if (MangActual in [1..MCxP]) and (volumen > 0.001) then begin
+                if (MangActual in [1..MCxP]) and (volumen > 0.001) and (HoraTotales<HoraFinv) then begin
                   TotalLitros[MangActual] := TotalLitros[MangActual] + volumen;
                   AgregaLog('Total Calculado Error9 Pos:' + IntToStr(xpos) +
                             ' Mang:' + IntToStr(MangActual) +
