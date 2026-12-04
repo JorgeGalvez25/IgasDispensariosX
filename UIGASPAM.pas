@@ -205,7 +205,10 @@ type
        esDiesel:Boolean;
        HoraPresetFlu:TDateTime;
        HoraReaplicaFluAct:TDateTime; // proxima reaplicacion de FLUACT (0 = sin programar)
+       FluActMang:Integer;           // ultima manguera de FLUACT enviada (0 = ninguna)
+       HoraPresetFluAct:TDateTime;   // preset de flujo pendiente de cancelar (0 = ninguno, -1 = cancelado, esperando que deje el 9)
        HoraTotales:TDateTime;
+       SwTotalesLeidos:boolean; // totales en memoria sin despacho posterior
      end;
 
      RegCmnd = record
@@ -295,14 +298,14 @@ begin
     GSentinelKey:=licencia;
     minutosLog:=StrToInt(config.ReadString('CONF','MinutosLog','0'));
     ListaCmnd:=TStringList.Create;
+    ListaLog:=TStringList.Create;
+    ListaLogPetRes:=TStringList.Create;
     Randomize;
     ServerSocket1.Active:=True;
     detenido:=True;
     estado:=-1;
     SwComandoB:=false;
     horaLog:=Now;
-    ListaLog:=TStringList.Create;
-    ListaLogPetRes:=TStringList.Create;
 
     ReautorizaPam:='No';
     FlujoPorVehiculo:=Mayusculas(config.ReadString('CONF','FlujoPorVehiculo',''))='SI';
@@ -750,7 +753,7 @@ var lin,ss,rsp,ss2,
     XMANG,XCTE,XVEHI,
     xcomb,xp,xc,xfolio:integer;
     xgrade:char;
-    precioComb,
+    precioComb,xadic,
     ximporte:real;
     xvol,ximp:real;
     swerr,SwAplicaMapa,swAllTotals,SwFlu,SwCerrarMin:boolean;
@@ -792,6 +795,8 @@ begin
                    SwA:=true; //CAMBIO
                  estatusant:=estatus;
                  estatus:=StrToIntDef(ss[xpos],0);
+                 if estatus<>1 then
+                   SwTotalesLeidos:=False;
                  if (estatus=0)and(SwActivo) then begin
                    if (estatusant in [1..10]) then
                      ContDA:=0
@@ -851,16 +856,10 @@ begin
                            end;
 
                            if VersionPam1000='3' then
-                             ss:='@020'+IntToClaveNum(xpos,2)+'010'+ValorPAMF+xprodauto
+                             ListaCmnd.Add('@020'+IntToClaveNum(xpos,2)+'010'+ValorPAMF+xprodauto)
                            else
-                             ss:='P'+IntToClaveNum(xpos,2)+'01000'+ValorPAMF+'0';
-
-                           ComandoConsola(ss);
-                           EsperaMiliseg(1000);
-
-                           ss:='E'+IntToClaveNum(xpos,2);
-                           EsperaMiliseg(500);
-                           ComandoConsola(ss);
+                             ListaCmnd.Add('P'+IntToClaveNum(xpos,2)+'01000'+ValorPAMF+'0');
+                           HoraPresetFluAct:=Now;
                            swflujovehiculo:=false;
                          end;
                          FinVenta:=0;
@@ -874,110 +873,65 @@ begin
                          AgregaLog('Reaplica FLUACT Pos: '+IntToStr(xpos));
                          FluAct:=True;
                        end;
-                       if (FluAct) and (SwFlu) then begin
-                         if (TAdic31[xpos]>0) or (FluMin) then begin
+                       // FLUACT: un preset por manguera y por vuelta; la cancelacion va en una vuelta posterior
+                       if (FluAct) and (SwFlu) and (HoraPresetFluAct=0) then begin
+                         xmang:=FluActMang+1;
+                         xadic:=0;
+                         while xmang<=3 do begin
+                           case xmang of
+                             1:xadic:=TAdic31[xpos];
+                             2:xadic:=TAdic32[xpos];
+                             else xadic:=TAdic33[xpos];
+                           end;
+                           if (xadic>0) or (FluMin) then
+                             Break;
+                           inc(xmang);
+                         end;
+                         if xmang<=3 then begin
                            xprodauto:='000000';
-                           with TPosCarga[xpos] do begin
-                             for xc:=1 to NoComb do if xc in [1..4] then begin
-                               xp:=TPosx[xc];
-                               if xp in [1..6] then
-                                 xprodauto[xp]:='1';
-                             end;
+                           for xc:=1 to NoComb do if xc in [1..4] then begin
+                             xp:=TPosx[xc];
+                             if xp in [1..6] then
+                               xprodauto[xp]:='1';
                            end;
                            if TipoClb='7' then
-                             ValorPam1:='957'+IfThen(esDiesel,'4','3')+FloatToStr(TAdic31[xpos])
+                             ss2:='957'+IfThen(esDiesel,'4','3')+FloatToStr(xadic)
                            else
-                             ValorPam1:='8'+IntToClaveNum(xpos,2)+'1'+IfThen((TipoClb='5') and FluMin5,'0',FloatToStr(TAdic31[xpos]));
+                             ss2:='8'+IntToClaveNum(xpos,2)+IntToStr(xmang)+IfThen((TipoClb='5') and FluMin5,'0',FloatToStr(xadic));
                            if VersionPam1000='3' then
-                             ss:='@020'+IntToClaveNum(xpos,2)+'010'+ValorPam1+xprodauto
+                             ListaCmnd.Add('@020'+IntToClaveNum(xpos,2)+'010'+ss2+xprodauto)
                            else
-                             ss:='P'+IntToClaveNum(xpos,2)+'01000'+ValorPAM1+'0';
-                           ComandoConsola(ss);
-                           EsperaMiliseg(500);
-                           ss:='E'+IntToClaveNum(xpos,2);
-                           ComandoConsola(ss);
-                           EsperaMiliseg(500);
+                             ListaCmnd.Add('P'+IntToClaveNum(xpos,2)+'01000'+ss2+'0');
+                           FluActMang:=xmang;
+                           HoraPresetFluAct:=Now;
                            FluMin:=False;
-                         end;
-                         if (TAdic32[xpos]>0) or (FluMin) then begin
-                           xprodauto:='000000';
-                           with TPosCarga[xpos] do begin
-                             for xc:=1 to NoComb do if xc in [1..4] then begin
-                               xp:=TPosx[xc];
-                               if xp in [1..6] then
-                                 xprodauto[xp]:='1';
-                             end;
+                         end
+                         else begin
+                           FluActMang:=0;
+                           FluAct:=False;
+                           if TipoClb='5' then begin
+                             if not FluMin5 then
+                               HoraReaplicaFluAct:=IncSecond(Now,3600+Random(181))
+                             else
+                               HoraReaplicaFluAct:=0;
                            end;
-                           if TipoClb='7' then
-                             ValorPam2:='957'+IfThen(esDiesel,'4','3')+FloatToStr(TAdic32[xpos])
-                           else
-                             ValorPam2:='8'+IntToClaveNum(xpos,2)+'2'+IfThen((TipoClb='5') and FluMin5,'0',FloatToStr(TAdic32[xpos]));
-                           if VersionPam1000='3' then
-                             ss:='@020'+IntToClaveNum(xpos,2)+'010'+ValorPam2+xprodauto
-                           else
-                             ss:='P'+IntToClaveNum(xpos,2)+'01000'+ValorPAM2+'0';
-                           ComandoConsola(ss);
-                           EsperaMiliseg(500);
-                           ss:='E'+IntToClaveNum(xpos,2);
-                           ComandoConsola(ss);
-                           EsperaMiliseg(500);
-                         end;
-                         if (TAdic33[xpos]>0) or (FluMin) then begin
-                           xprodauto:='000000';
-                           with TPosCarga[xpos] do begin
-                             for xc:=1 to NoComb do if xc in [1..4] then begin
-                               xp:=TPosx[xc];
-                               if xp in [1..6] then
-                                 xprodauto[xp]:='1';
-                             end;
-                           end;
-                           if TipoClb='7' then
-                             ValorPam3:='957'+IfThen(esDiesel,'4','3')+FloatToStr(TAdic33[xpos])
-                           else
-                             ValorPam3:='8'+IntToClaveNum(xpos,2)+'3'+IfThen((TipoClb='5') and FluMin5,'0',FloatToStr(TAdic33[xpos]));
-                           if VersionPam1000='3' then
-                             ss:='@020'+IntToClaveNum(xpos,2)+'010'+ValorPam3+xprodauto
-                           else
-                             ss:='P'+IntToClaveNum(xpos,2)+'01000'+ValorPAM3+'0';
-                           ComandoConsola(ss);
-                           EsperaMiliseg(500);
-                           ss:='E'+IntToClaveNum(xpos,2);
-                           ComandoConsola(ss);
-                           EsperaMiliseg(500);
-                         end;
-                         FluAct:=False;
-                         SwFlu:=False;
-                         if TipoClb='5' then begin
-                           if not FluMin5 then
-                             HoraReaplicaFluAct:=IncSecond(Now,3600+Random(181))
-                           else
-                             HoraReaplicaFluAct:=0;
                          end;
                        end
-                       else if (FluStd) and (SwFlu) then begin
-                         ss:='P'+IntToClaveNum(xpos,2)+'0'+'1'+'000937150';
+                       else if (FluStd) and (SwFlu) and (HoraPresetFluAct=0) then begin
                          if VersionPam1000='3' then
-                           ss:='@020'+IntToClaveNum(xpos,2)+'010937150111000'
+                           ListaCmnd.Add('@020'+IntToClaveNum(xpos,2)+'010937150111000')
                          else
-                           ss:='P'+IntToClaveNum(xpos,2)+'0'+'1'+'000937150';
-                         ComandoConsola(ss);
-                         EsperaMiliseg(500);
-                         ss:='E'+IntToClaveNum(xpos,2);
-                         ComandoConsola(ss);
-                         EsperaMiliseg(500);
+                           ListaCmnd.Add('P'+IntToClaveNum(xpos,2)+'0'+'1'+'000937150');
+                         HoraPresetFluAct:=Now;
                          FluStd:=False;
                          SwFlu:=False;
                        end
-                       else if (FluMin) and (SwFlu) then begin
+                       else if (FluMin) and (SwFlu) and (HoraPresetFluAct=0) then begin
                          if VersionPam1000='3' then
-                           ss:='@020'+IntToClaveNum(xpos,2)+'010924760111000'
+                           ListaCmnd.Add('@020'+IntToClaveNum(xpos,2)+'010924760111000')
                          else
-                           ss:='P'+IntToClaveNum(xpos,2)+'0'+'1'+'000924760';
-                         ComandoConsola(ss);
-                         EsperaMiliseg(500);
-                         ss:='E'+IntToClaveNum(xpos,2);
-                         ComandoConsola(ss);
-                         EsperaMiliseg(500);
+                           ListaCmnd.Add('P'+IntToClaveNum(xpos,2)+'0'+'1'+'000924760');
+                         HoraPresetFluAct:=Now;
                          FluMin:=False;
                          SwFlu:=False;
                        end;
@@ -987,6 +941,7 @@ begin
                        //IniciaCarga:=true;
                        SwCargando:=true;
                        SwPidiendoTotales:=False;
+                       SwTotalesLeidos:=False;
                        SwDesp:=False;
                      end;
                    3:begin
@@ -1016,10 +971,8 @@ begin
                        descestat:='Autorizada';         // AUTHORIZED
                        swautorizada:=true;
                        if SecondsBetween(Now,HoraPresetFlu) in [2..10] then begin
-                         ss:='E'+IntToClaveNum(xpos,2); // STOP
-                         ComandoConsola(ss);
+                         ListaCmnd.Add('E'+IntToClaveNum(xpos,2)); // STOP
                          HoraPresetFlu:=0;
-                         EsperaMiliSeg(100);
                          if SwEspMin then begin
                            SwCerrarMin:=True;
                            for xposx:=1 to MaxPosCarga do
@@ -1032,6 +985,13 @@ begin
                        end;
                      end;
                  end;
+                 // Cancela el preset de flujo enviado en una vuelta anterior; -1 = 'E' enviada, espera que deje el 9
+                 if (HoraPresetFluAct>0) and (MilliSecondsBetween(Now,HoraPresetFluAct)>=500) then begin
+                   ListaCmnd.Add('E'+IntToClaveNum(xpos,2));
+                   HoraPresetFluAct:=-1;
+                 end
+                 else if (HoraPresetFluAct<0) and (estatus<>9) then
+                   HoraPresetFluAct:=0;
                  case estatus of
                    0,6:begin
                        xestado:=xestado+'0';
@@ -1316,6 +1276,9 @@ begin
                      end;
                    end;
                  end;
+                 SwTotalesLeidos:=True;
+                 for i:=1 to nocomb do if SwTotales[i] then
+                   SwTotalesLeidos:=False;
                end;
              end;
            except
@@ -1332,6 +1295,9 @@ begin
                    SwTotales[i]:=false;
                    TotalLitros[i]:=StrToFloat(copy(lin,6,10))/100;
                  end;
+                 SwTotalesLeidos:=True;
+                 for i:=1 to nocomb do if SwTotales[i] then
+                   SwTotalesLeidos:=False;
                end;
              end;
            except
@@ -1462,7 +1428,12 @@ begin
             xpos:=SnPosCarga;
             rsp:='OK';
             if (SnPosCarga in [1..MaxPosCarga]) then begin
-              if (TPosCarga[SnPosCarga].estatus in [1,5])or(TPosCarga[SnPosCarga].SwOCC) then begin
+              if TPosCarga[SnPosCarga].HoraPresetFluAct<>0 then begin
+                SwAplicaCmnd:=false; // se reintenta cuando se cancele el preset de flujo
+                if TabCmnd[xcmnd].SwNuevo then
+                  TPosCarga[SnPosCarga].SwOCC:=false;
+              end
+              else if (TPosCarga[SnPosCarga].estatus in [1,5])or(TPosCarga[SnPosCarga].SwOCC) then begin
                 // Valida que se haya aplicado el PRESET
                 if TabCmnd[xcmnd].SwNuevo then begin
                   TPosCarga[SnPosCarga].SwOCC:=false;
@@ -1583,7 +1554,12 @@ begin
             xpos:=SnPosCarga;
             rsp:='OK';
             if (SnPosCarga in [1..MaxPosCarga]) then begin
-              if (TPosCarga[SnPosCarga].estatus in [1,5])or(TPosCarga[SnPosCarga].SwOCC) then begin
+              if TPosCarga[SnPosCarga].HoraPresetFluAct<>0 then begin
+                SwAplicaCmnd:=false; // se reintenta cuando se cancele el preset de flujo
+                if TabCmnd[xcmnd].SwNuevo then
+                  TPosCarga[SnPosCarga].SwOCC:=false;
+              end
+              else if (TPosCarga[SnPosCarga].estatus in [1,5])or(TPosCarga[SnPosCarga].SwOCC) then begin
                 // Valida que se haya aplicado el PRESET
                 if TabCmnd[xcmnd].SwNuevo then begin
                   TPosCarga[SnPosCarga].SwOCC:=false;
@@ -1833,8 +1809,10 @@ begin
             end
             else if tipoclb='7' then begin
               for xpos:=1 to MaxPosCarga do begin
-                if (xpos<=MaxPosCargaActiva) and (xpos mod 2 = 1) then
+                if (xpos<=MaxPosCargaActiva) and (xpos mod 2 = 1) then begin
                   TPosCarga[xpos].FluAct:=True;
+                  TPosCarga[xpos].FluActMang:=0;
+                end;
               end;
             end
             else if (TipoClb='5') and FluMinCero then begin
@@ -1979,6 +1957,7 @@ begin
                   TAdic32[xpos]:=0;
                   TAdic33[xpos]:=0;
                   TPosCarga[xpos].FluAct:=True;
+                  TPosCarga[xpos].FluActMang:=0;
                   TPosCarga[xpos].FluMin:=True;
                 end;
               end;
@@ -2090,6 +2069,7 @@ begin
             FluMin5:=False;
             for xpos:=1 to MaxPosCarga do begin
               TPosCarga[xpos].FluAct:=True;
+              TPosCarga[xpos].FluActMang:=0;
             end;
           end
           else if ss='ESTADI' then begin
@@ -2104,6 +2084,8 @@ begin
           else if ss='SIMADI' then begin
             for xpos:=1 to MaxPosCarga do begin
               TPosCarga[xpos].FluAct:=False;
+              TPosCarga[xpos].FluActMang:=0;
+              TPosCarga[xpos].HoraReaplicaFluAct:=0;
               TPosCarga[xpos].FluStd:=False;
               TPosCarga[xpos].FluMin:=False;
             end;
@@ -2358,6 +2340,7 @@ begin
       SwAutorizada:=false;
       SwAutorizando:=false;
       SwPidiendoTotales:=False;
+      SwTotalesLeidos:=False;
       for j:=1 to MCxP do begin
         SwTotales[j]:=true;
         TotalLitros[j]:=0;
@@ -2372,6 +2355,8 @@ begin
       ContOcc:=0;
       HoraPresetFlu:=0;
       HoraReaplicaFluAct:=0;
+      FluActMang:=0;
+      HoraPresetFluAct:=0;
     end;
 
     for i:=0 to posiciones.Count-1 do begin
@@ -2723,7 +2708,7 @@ end;
 
 function TSQLPReader.TotalesBomba(msj: string): string;
 var
-  xpos,xfolioCmnd:Integer;
+  xpos,xfolioCmnd,i:Integer;
   valor:string;
 begin
   try
@@ -2734,6 +2719,20 @@ begin
     end;
 
     xfolioCmnd:=EjecutaComando('TOTAL'+' '+IntToStr(xpos));
+
+    // Sin despacho desde la ultima lectura, el comando se resuelve con los totales en memoria
+    if (xfolioCmnd>0) and (xpos<=MaxPosCarga) and (TPosCarga[xpos].SwTotalesLeidos) then begin
+      for i:=1 to 200 do if (TabCmnd[i].SwActivo) and (TabCmnd[i].folio=xfolioCmnd) then begin
+        with TPosCarga[xpos] do
+          TabCmnd[i].Respuesta:='OK'+FormatFloat('0.000',ToTalLitros[1])+'|'+FormatoMoneda(ToTalLitros[1]*LPrecios[TCombx[1]])+'|'+
+                                     FormatFloat('0.000',ToTalLitros[2])+'|'+FormatoMoneda(ToTalLitros[2]*LPrecios[TCombx[2]])+'|'+
+                                     FormatFloat('0.000',ToTalLitros[3])+'|'+FormatoMoneda(ToTalLitros[3]*LPrecios[TCombx[3]])+'|';
+        TabCmnd[i].SwNuevo:=false;
+        TabCmnd[i].SwResp:=true;
+        AgregaLog(LlenaStr(TabCmnd[i].Comando,'I',40,' ')+' Respuesta: '+TabCmnd[i].Respuesta);
+        Break;
+      end;
+    end;
 
     valor:=IfThen(xfolioCmnd>0, 'True', 'False');
 
@@ -2769,6 +2768,7 @@ end;
 
 function TSQLPReader.Iniciar: string;
 var
+  xpos: integer;
   haspObj: OleVariant;
   haspPath, haspResult, haspMessage: string;
 begin
@@ -2813,6 +2813,8 @@ begin
 
     detenido:=False;
     estado:=1;
+    for xpos:=1 to MaxPosCarga do
+      TPosCarga[xpos].SwTotalesLeidos:=False;
     Timer1.Enabled:=True;
     numPaso:=0;
 
@@ -3335,7 +3337,7 @@ begin
   for xpos := 1 to MaxPosCarga do
     with TPosCarga[xpos] do
       if (NoComb > 0) and (not SwDesHabilitado) and SwActivo and
-         (FluAct or FluStd or FluMin) then
+         (FluAct or FluStd or FluMin or (HoraPresetFluAct <> 0)) then
       begin
         Result := True;
         Exit;
@@ -3354,6 +3356,7 @@ begin
       if (TAdic31[xpos] > 0) or (TAdic32[xpos] > 0) or (TAdic33[xpos] > 0) then
       begin
         FluAct := True;
+        FluActMang := 0;
         if FluMin5 then
           HoraReaplicaFluAct := 0;
       end;
