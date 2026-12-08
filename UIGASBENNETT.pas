@@ -26,6 +26,8 @@ type
     procedure Timer2Timer(Sender: TObject);
   private
     { Private declarations }
+    UltimoFlujo: string;         // ultimo FLUSTD o FLUACT aplicado
+    HoraUltimoFlujo: TDateTime;
     ContadorAlarma:integer;
     LineaBuff,
     LineaTimer,
@@ -112,6 +114,7 @@ type
     procedure Detener(folio:Integer);
     function ObtenerEstado: string;
     procedure GuardarLog(folio:Integer);
+    procedure RegistraUltimoFlujo(const comando, respuesta: string);
     procedure GuardarLogPetRes(folio:Integer);
     procedure ObtenerLog(folio:Integer; r:Integer);
     procedure ObtenerLogPetRes(folio:Integer; r:Integer);
@@ -1966,6 +1969,7 @@ begin
             TabCmnd[claveCmnd].SwNuevo:=false;
             TabCmnd[claveCmnd].SwResp:=true;
             TabCmnd[claveCmnd].Respuesta:=rsp;
+            RegistraUltimoFlujo(TabCmnd[claveCmnd].Comando, rsp);
             AgregaLogPetRes('C '+LlenaStr(TabCmnd[claveCmnd].Comando,'I',40,' ')+' Respuesta: '+TabCmnd[claveCmnd].Respuesta);
           end;
         end;
@@ -2257,10 +2261,27 @@ begin
   Result:='True|'+IntToStr(estado)+'|';
 end;
 
+// Guarda la hora del ultimo FLUSTD o FLUACT aplicado
+procedure TSQLBReader.RegistraUltimoFlujo(const comando, respuesta: string);
+var
+  cmd: string;
+begin
+  cmd := ExtraeElemStrSep(comando, 1, ' ');
+  if (respuesta = 'OK') and ((cmd = 'FLUSTD') or (cmd = 'FLUACT')) then
+  begin
+    UltimoFlujo := cmd;
+    HoraUltimoFlujo := Now;
+  end;
+end;
+
 procedure TSQLBReader.GuardarLog(folio:Integer);
 begin
   try
     AgregaLog(InfoVersionModulo('UIGASBENNETT'));
+    if HoraUltimoFlujo > 0 then
+      AgregaLog('Ultimo ' + UltimoFlujo + ': ' + FormatDateTime('dd/mm/yyyy hh:nn:ss', HoraUltimoFlujo))
+    else
+      AgregaLog('Ultimo FLUSTD/FLUACT: Sin aplicar');
     ListaLog.SaveToFile(rutaLog+'\LogDisp'+FiltraStrNum(FechaHoraToStr(Now))+'.txt');
     GuardarLogPetRes(0);
     GuardaLogComandos;

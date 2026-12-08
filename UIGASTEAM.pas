@@ -32,6 +32,8 @@ type
     procedure ServiceStop(Sender: TService; var Stopped: Boolean);
   private
     { Private declarations }
+    UltimoFlujo: string;         // ultimo FLUSTD o FLUACT aplicado
+    HoraUltimoFlujo: TDateTime;
     SwAplicaCmnd:Boolean;   
     LineaBuff,
     LineaTimer,
@@ -101,6 +103,7 @@ type
     procedure FinVenta(folio:Integer; msj: string);
     procedure RespuestaComando(folio:Integer; msj: string);
     procedure GuardarLog(folio:Integer);
+    procedure RegistraUltimoFlujo(const comando, respuesta: string);
     procedure GuardarLogPetRes(folio:Integer);
     function AgregaPosCarga(posiciones: TlkJSONbase): string;
     procedure Inicializar(folio:Integer; msj: string);
@@ -1403,10 +1406,27 @@ begin
   end;
 end;
 
+// Guarda la hora del ultimo FLUSTD o FLUACT aplicado
+procedure TSQLTReader.RegistraUltimoFlujo(const comando, respuesta: string);
+var
+  cmd: string;
+begin
+  cmd := ExtraeElemStrSep(comando, 1, ' ');
+  if (respuesta = 'OK') and ((cmd = 'FLUSTD') or (cmd = 'FLUACT')) then
+  begin
+    UltimoFlujo := cmd;
+    HoraUltimoFlujo := Now;
+  end;
+end;
+
 procedure TSQLTReader.GuardarLog(folio:Integer);
 begin
   try
     AgregaLog(InfoVersionModulo('UIGASTEAM'));
+    if HoraUltimoFlujo > 0 then
+      AgregaLog('Ultimo ' + UltimoFlujo + ': ' + FormatDateTime('dd/mm/yyyy hh:nn:ss', HoraUltimoFlujo))
+    else
+      AgregaLog('Ultimo FLUSTD/FLUACT: Sin aplicar');
     ListaLog.SaveToFile(rutaLog+'\LogDisp'+FiltraStrNum(FechaHoraToStr(Now))+'.txt');
     GuardarLogPetRes(0);
     if folio>0 then
@@ -2326,6 +2346,7 @@ begin
       if SwAplicaCmnd then begin
         TabCmnd[xcmnd].SwResp:=true;
         TabCmnd[xcmnd].Respuesta:=rsp;
+        RegistraUltimoFlujo(TabCmnd[xcmnd].Comando, rsp);
         AgregaLog(LlenaStr(TabCmnd[xcmnd].Comando,'I',40,' ')+' Respuesta: '+TabCmnd[xcmnd].Respuesta);
       end;
       TabCmnd[xcmnd].SwNuevo:=false;

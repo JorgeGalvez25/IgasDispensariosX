@@ -23,6 +23,8 @@ type
     procedure pSerialTriggerAvail(CP: TObject; Count: Word);
   private
     { Private declarations }
+    UltimoFlujo: string;         // ultimo FLUSTD o FLUACT aplicado
+    HoraUltimoFlujo: TDateTime;
     SwEsperaComando,
     SwPasoBien      :boolean;
     PosCiclo,ls,
@@ -105,6 +107,7 @@ type
     function FechaHoraExtToStr(FechaHora:TDateTime):String;
     function CRC16(Data: string): string;
     function GuardarLog:string;
+    procedure RegistraUltimoFlujo(const comando, respuesta: string);
     function GuardarLogPetRes:string;
     function Login(mensaje: string): string;
     function Logout: string;
@@ -757,10 +760,27 @@ begin
   end;
 end;
 
+// Guarda la hora del ultimo FLUSTD o FLUACT aplicado
+procedure TSQLKReader.RegistraUltimoFlujo(const comando, respuesta: string);
+var
+  cmd: string;
+begin
+  cmd := ExtraeElemStrSep(comando, 1, ' ');
+  if (respuesta = 'OK') and ((cmd = 'FLUSTD') or (cmd = 'FLUACT')) then
+  begin
+    UltimoFlujo := cmd;
+    HoraUltimoFlujo := Now;
+  end;
+end;
+
 function TSQLKReader.GuardarLog: string;
 begin
   try
     AgregaLog(InfoVersionModulo('UIGASKAIROS'));
+    if HoraUltimoFlujo > 0 then
+      AgregaLog('Ultimo ' + UltimoFlujo + ': ' + FormatDateTime('dd/mm/yyyy hh:nn:ss', HoraUltimoFlujo))
+    else
+      AgregaLog('Ultimo FLUSTD/FLUACT: Sin aplicar');
     ListaLog.SaveToFile(rutaLog+'\LogDisp'+FiltraStrNum(FechaHoraToStr(Now))+'.txt');
     GuardarLogPetRes;
     Result:='True|'+rutaLog+'\LogDisp'+FiltraStrNum(FechaHoraToStr(Now))+'.txt|';
@@ -2573,6 +2593,7 @@ begin
               rsp:='OK';
             TabCmnd[xcmnd].SwResp:=true;
             TabCmnd[xcmnd].Respuesta:=rsp;
+            RegistraUltimoFlujo(TabCmnd[xcmnd].Comando, rsp);
             AgregaLog(LlenaStr(TabCmnd[xcmnd].Comando,'I',40,' ')+' Respuesta: '+TabCmnd[xcmnd].Respuesta);
           end;
         end

@@ -62,6 +62,8 @@ type
     procedure ClientSocket1Read(Sender: TObject; Socket: TCustomWinSocket);
   private
     { Private declarations }
+    UltimoFlujo: string;         // ultimo FLUSTD o FLUACT aplicado
+    HoraUltimoFlujo: TDateTime;
     WtwDivImporte:Integer;
     WtwDivLitros:Integer;
     GtwTimeout:Integer;
@@ -169,6 +171,7 @@ type
     procedure Terminar(folio:Integer);
     procedure IniciaPrecios(folio:Integer; msj:string);
     procedure GuardarLog(folio:Integer);
+    procedure RegistraUltimoFlujo(const comando, respuesta: string);
     procedure GuardarLogPetRes(folio:Integer);
     procedure TotalesBomba(folio:Integer; msj: string);
     procedure Login(folio:Integer; mensaje:string);
@@ -2770,6 +2773,7 @@ begin
             rsp:='OK';
           TabCmnd[xcmnd].SwResp:=true;
           TabCmnd[xcmnd].Respuesta:=rsp;
+          RegistraUltimoFlujo(TabCmnd[xcmnd].Comando, rsp);
           AgregaLog(LlenaStr(TabCmnd[xcmnd].Comando,'I',40,' ')+' Respuesta: '+TabCmnd[xcmnd].Respuesta);
         end;
       end;
@@ -4010,12 +4014,29 @@ begin
   end;
 end;
 
+// Guarda la hora del ultimo FLUSTD o FLUACT aplicado
+procedure TSQLW2Reader.RegistraUltimoFlujo(const comando, respuesta: string);
+var
+  cmd: string;
+begin
+  cmd := ExtraeElemStrSep(comando, 1, ' ');
+  if (respuesta = 'OK') and ((cmd = 'FLUSTD') or (cmd = 'FLUACT')) then
+  begin
+    UltimoFlujo := cmd;
+    HoraUltimoFlujo := Now;
+  end;
+end;
+
 procedure TSQLW2Reader.GuardarLog(folio: Integer);
 begin
   try
     horaLog:=Now;
     AgregaLog(InfoVersionModulo('UIGASWAYNE2W'));
     AgregaLog('Fecha y hora de arranque: '+FechaHoraExtToStr(HoraArranque));
+    if HoraUltimoFlujo > 0 then
+      AgregaLog('Ultimo ' + UltimoFlujo + ': ' + FormatDateTime('dd/mm/yyyy hh:nn:ss', HoraUltimoFlujo))
+    else
+      AgregaLog('Ultimo FLUSTD/FLUACT: Sin aplicar');
     ListaLog.SaveToFile(rutaLog+'\LogDisp'+FiltraStrNum(FechaHoraToStr(Now))+'.txt');
     GuardarLogPetRes(0);
     if folio>0 then

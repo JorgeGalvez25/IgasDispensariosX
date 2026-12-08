@@ -52,6 +52,8 @@ type
     procedure Timer2Timer(Sender: TObject);
   private
     { Private declarations }
+    UltimoFlujo: string;         // ultimo FLUSTD o FLUACT aplicado
+    HoraUltimoFlujo: TDateTime;
     NumPaso: integer;
     iBytesEsperados: integer;
     bListo, bEndOfText, bLineFeed: boolean;
@@ -142,6 +144,7 @@ type
     procedure Inicializar(folio:Integer; msj: string);
     procedure LiberaInicializacion;
     procedure GuardarLog(folio:Integer);
+    procedure RegistraUltimoFlujo(const comando, respuesta: string);
     procedure GuardarLogPetRes(folio:Integer);
     procedure TotalesBomba(folio:Integer; msj: string);
     procedure Login(folio:Integer; mensaje:string);
@@ -1994,6 +1997,7 @@ begin
             rsp := 'OK';
           TabCmnd[xcmnd].SwResp := true;
           TabCmnd[xcmnd].Respuesta := rsp;
+          RegistraUltimoFlujo(TabCmnd[xcmnd].Comando, rsp);
           AgregaLog(LlenaStr(TabCmnd[xcmnd].comando, 'I', 40, ' ') + ' Respuesta: ' + TabCmnd[xcmnd].Respuesta);
         end;
       end;
@@ -2547,6 +2551,7 @@ begin
       begin
         HoraReaplicaFluAct[xmang] := 0;
         AgregaLog('Reaplica FLUACT Pos: ' + IntToStr(xpos) + ' Manguera: ' + IntToStr(xmang));
+        RegistraUltimoFlujo('FLUACT', 'OK');
         if TipoClb[1] = '8' then
         begin
           TAplicado8[xpos, xmang] := -1;
@@ -4374,12 +4379,29 @@ begin
   end;
 end;
 
+// Guarda la hora del ultimo FLUSTD o FLUACT aplicado
+procedure TSQLGReader.RegistraUltimoFlujo(const comando, respuesta: string);
+var
+  cmd: string;
+begin
+  cmd := ExtraeElemStrSep(comando, 1, ' ');
+  if (respuesta = 'OK') and ((cmd = 'FLUSTD') or (cmd = 'FLUACT')) then
+  begin
+    UltimoFlujo := cmd;
+    HoraUltimoFlujo := Now;
+  end;
+end;
+
 procedure TSQLGReader.GuardarLog(folio: Integer);
 begin
   try
     horaLog:=Now;
     AgregaLog(InfoVersionModulo('UIGASGILBARCO'));
     AgregaLog('Fecha y hora de arranque: '+FechaHoraExtToStr(HoraArranque));
+    if HoraUltimoFlujo > 0 then
+      AgregaLog('Ultimo ' + UltimoFlujo + ': ' + FormatDateTime('dd/mm/yyyy hh:nn:ss', HoraUltimoFlujo))
+    else
+      AgregaLog('Ultimo FLUSTD/FLUACT: Sin aplicar');
     ListaLog.SaveToFile(rutaLog+'\LogDisp'+FiltraStrNum(FechaHoraToStr(Now))+'.txt');
     GuardarLogPetRes(0);
     if folio>0 then
