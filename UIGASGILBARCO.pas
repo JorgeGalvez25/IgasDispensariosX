@@ -304,6 +304,7 @@ var
   TAplicado8: array[1..32, 1..3] of Integer;    // P*10+% aplicado en el dispensario (-1 = desconocido)
   Cola8: array[1..MaxCola8] of TCmnd8;
   NCola8, PosCola8, ICola8: Integer;            // comandos pendientes; posicion e indice del comando en proceso
+  MinutosReaplicaFluAct: Integer;               // minutos entre reaplicaciones de FLUACT (TipoClb 5 y 8)
   Licencia3Ok: Boolean;
   Servicio: TService;
 
@@ -410,6 +411,9 @@ begin
     ProtGilbarco := StrToIntDef(config.ReadString('CONF', 'ProtGilbarco', '0'), 0);
     if not (ProtGilbarco in [0..4]) then
       ProtGilbarco := 0;
+    MinutosReaplicaFluAct := StrToIntDef(config.ReadString('CONF', 'MinutosReaplicaFluAct', '60'), 60);
+    if MinutosReaplicaFluAct < 1 then
+      MinutosReaplicaFluAct := 60;
     for i := 1 to 32 do
       for j := 1 to 3 do
         TAplicado8[i, j] := -1;
@@ -2525,10 +2529,10 @@ begin
         end;
 end;
 
-// Cada manguera se reaplica entre 60 y 63 minutos despues de aplicarse
+// Cada manguera se reaplica MinutosReaplicaFluAct minutos despues de aplicarse, mas 0 a 3 minutos al azar
 procedure TSQLGReader.ProgramaReaplicaFluAct(xpos, xmang: integer);
 begin
-  TPosCarga[xpos].HoraReaplicaFluAct[xmang] := IncSecond(Now, 3600 + Random(181));
+  TPosCarga[xpos].HoraReaplicaFluAct[xmang] := IncSecond(Now, MinutosReaplicaFluAct * 60 + Random(181));
 end;
 
 procedure TSQLGReader.ReaplicaFluAct(xpos: integer);
@@ -3534,7 +3538,17 @@ begin
           NCola8 := 0;
           PosCola8 := 0;
           ICola8 := 0;
-        end;
+        end
+        else if TipoClb[1] = '5' then
+          // Aplica el porcentaje de ConfAdic para programar su reaplicacion
+          for xpos := 1 to MaxPosCarga do
+            with TPosCarga[xpos] do
+              for i := 1 to 3 do
+                if FluActConfigurado[i] then
+                begin
+                  FluActPendiente[i] := True;
+                  FluAct := True;
+                end;
       end;
 
       if TipoClb[1] = '2' then
