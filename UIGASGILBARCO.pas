@@ -233,6 +233,7 @@ type
     CombActual: Integer;
     MangActual: Integer;
     HoraTotales:TDateTime;
+    SwTotalesLeidos: boolean; // totales en memoria sin despacho posterior
     EsDiesel:Boolean;
     SinComunicacion: Boolean;
     HoraDesconexion: TDateTime;
@@ -1239,6 +1240,7 @@ begin
         end;
         SwDeshabil := false;
         SwTotales := true;
+        SwTotalesLeidos := false;
         SwLeeVenta := False;
         SwFinVenta := false;
         SwNivelPrecio := true;
@@ -2934,18 +2936,23 @@ begin
                           HoraNivelPrecio := Now + 5 * TMSegundo;
                           Swleeventa := true;
                           SwTotales := true;
+                          SwTotalesLeidos := false;
                           SinComunicacion := False;
                         end;
                         if (EstatusAnt in [3, 4]) and (Estatus = 1) then
                         begin // Termina Venta
                           swcargando := false;
+                          SwTotalesLeidos := false;
                           if EsperaFinVenta = 1 then
                             Estatus := 4
                           else
                             SwTotales := true;
                         end;
                         if estatus = 2 then
+                        begin
                           PosActual := 0;
+                          SwTotalesLeidos := false;
+                        end;
                         // Una venta en curso se sigue sondeando en cada ciclo
                         if (estatusant = 0) and (estatus = 0) and (not swcargando) then
                         begin
@@ -3143,6 +3150,7 @@ begin
                           ApplyTotalLitrosToJSON(PosCiclo,TotalLitros);
                           AgregaLog('R> ' + FormatFloat('###,###,##0.00', TotalLitros[1]) + ' / ' + FormatFloat('###,###,##0.00', TotalLitros[2]) + ' / ' + FormatFloat('###,###,##0.00', TotalLitros[3]));
                           SwTotales := false;
+                          SwTotalesLeidos := true;
                           HoraTotales:=Now;
                         end;
                       end
@@ -3163,6 +3171,7 @@ begin
                           ApplyTotalLitrosToJSON(PosCiclo,TotalLitros);
                           AgregaLog('R> ' + FormatFloat('###,###,##0.00', TotalLitros[1]) + ' / ' + FormatFloat('###,###,##0.00', TotalLitros[2]) + ' / ' + FormatFloat('###,###,##0.00', TotalLitros[3]));
                           SwTotales := false;
+                          SwTotalesLeidos := true;
                           HoraTotales:=Now;
                         end;
                       end;
@@ -4432,7 +4441,7 @@ end;
 
 procedure TSQLGReader.TotalesBomba(folio: Integer; msj: string);
 var
-  xpos,xfolioCmnd:Integer;
+  xpos,xfolioCmnd,i:Integer;
   valor:string;
 begin
   try
@@ -4443,6 +4452,21 @@ begin
     end;
 
     xfolioCmnd:=EjecutaComando('TOTAL'+' '+IntToStr(xpos));
+
+    // Sin despacho desde la ultima lectura, el comando se resuelve con los totales en memoria
+    if (xfolioCmnd > 0) and (xpos <= MaxPosCarga) and (TPosCarga[xpos].Estatus = 1) and (TPosCarga[xpos].SwTotalesLeidos) then
+    begin
+      for i := 1 to 200 do
+        if (TabCmnd[i].SwActivo) and (TabCmnd[i].folio = xfolioCmnd) then
+        begin
+          with TPosCarga[xpos] do
+            TabCmnd[i].Respuesta := 'OK' + FormatFloat('0.000', ToTalLitros[1]) + '|' + FormatoMoneda(ToTalLitros[1] * LPrecios[TComb[1]]) + '|' + FormatFloat('0.000', ToTalLitros[2]) + '|' + FormatoMoneda(ToTalLitros[2] * LPrecios[TComb[2]]) + '|' + FormatFloat('0.000', ToTalLitros[3]) + '|' + FormatoMoneda(ToTalLitros[3] * LPrecios[TComb[3]]) + '|';
+          TabCmnd[i].SwNuevo := false;
+          TabCmnd[i].SwResp := true;
+          AgregaLog(LlenaStr(TabCmnd[i].Comando, 'I', 40, ' ') + ' Respuesta: ' + TabCmnd[i].Respuesta);
+          Break;
+        end;
+    end;
 
     valor:=IfThen(xfolioCmnd>0, 'True', 'False');
 

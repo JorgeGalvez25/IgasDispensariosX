@@ -202,6 +202,7 @@ type
        flujovehiculo  :Real;
        auxprotec      :integer;
        HoraTotales:TDateTime;
+       SwTotalesLeidos:boolean; // totales en memoria sin despacho posterior
        SwError9PostVenta:boolean;
        SwRegistrada:Boolean; // True si la posicion fue enviada en INITIALIZE
      end;
@@ -855,6 +856,7 @@ begin
       swflujovehiculo:=False;
       auxprotec:=0;
       HoraTotales:=0;
+      SwTotalesLeidos:=false;
       HoraOcc:=0;
       HoraFinv:=0;
       SwRegistrada:=false;
@@ -983,14 +985,18 @@ end;
 procedure TSQLBReader.ComandoConsola(ss:string);
 var s1:string;
     cc:char;
+    i:integer;
 begin
   LinCmnd:=ss;
   CharCmnd:=LinCmnd[1];
   SwEsperaRsp:=true;
   ContEsperaRsp:=0;
   inc(ContadorAlarma);
-  if ContadorAlarma>10 then
+  if ContadorAlarma>10 then begin
     LinEstadoGen:=CadenaStr(length(LinEstadoGen),'0');
+    for i:=1 to MaximoDePosiciones do
+      TPosCarga[i].SwTotalesLeidos:=false;
+  end;
   Timer1.Enabled:=false;
   try
     LineaBuff:='';
@@ -1147,6 +1153,7 @@ begin
                case estatus of
                  0:begin
                      descestat:='---';
+                     SwTotalesLeidos:=false;
                    end;
                  1:begin
                      auxprotec:=0;
@@ -1199,14 +1206,17 @@ begin
                  5:begin
                      descestat:='Despachando';
                      swcargando:=true;
+                     SwTotalesLeidos:=false;
                    end;
                  6:begin
                      descestat:='Detenido';
                    end;
                  7:begin
                      descestat:='Fin de Venta';
-                     if Estatus<>Estatusant then
+                     if Estatus<>Estatusant then begin
                        HoraFinv:=Now;
+                       SwTotalesLeidos:=false;
+                     end;
                      if (Now-HoraFinv)>=(SegundosFinv*tmSegundo) then
                        ComandoConsolaBuff('J'+IntToClaveNum(xpos,2),False);
                    end;
@@ -1366,6 +1376,7 @@ begin
                  if TPos[j] in [1..4] then
                    TotalLitros[j]:=TotLts[TPos[j]];
                HoraTotales:=Now;
+               SwTotalesLeidos:=estatus in [1,7];
 
                ApplyTotalLitrosToJSON(xpos, TotalLitros);
              end;
@@ -1822,7 +1833,7 @@ begin
             else with TPosCarga[xpos] do begin
               if estatus in [1,7] then begin
                 // En fin de venta se leen los totales ya con la venta incluida
-                if (SecondsBetween(Now,HoraTotales)>10) or ((estatus=7) and (HoraTotales<HoraFinv)) then begin
+                if (not SwTotalesLeidos) or ((estatus=7) and (HoraTotales<HoraFinv)) then begin
                   SwCargaTotales:=True;
                   TabCmnd[claveCmnd].SwNuevo:=false;
                   SwAplicaCmnd:=False;
@@ -2616,7 +2627,7 @@ end;
 
 procedure TSQLBReader.TotalesBomba(folio:Integer; msj: string);
 var
-  xpos,xfolioCmnd:Integer;
+  xpos,xfolioCmnd,i:Integer;
   valor:string;
 begin
   try
@@ -2627,6 +2638,19 @@ begin
     end;
 
     xfolioCmnd:=EjecutaComando('TOTAL'+' '+IntToStr(xpos));
+    // Sin despacho desde la ultima lectura, el comando se resuelve con los totales en memoria
+    if (xfolioCmnd>0) and PosRegistrada(xpos) and (TPosCarga[xpos].SwTotalesLeidos) and (TPosCarga[xpos].estatus in [1,7]) then begin
+      for i:=1 to 200 do if (TabCmnd[i].SwActivo) and (TabCmnd[i].folio=xfolioCmnd) then begin
+        with TPosCarga[xpos] do
+          TabCmnd[i].Respuesta:='OK'+FormatFloat('0.000',ToTalLitros[1])+'|'+FormatoMoneda(ToTalLitros[1]*LPrecios[TComb[1]])+'|'+
+                                     FormatFloat('0.000',ToTalLitros[2])+'|'+FormatoMoneda(ToTalLitros[2]*LPrecios[TComb[2]])+'|'+
+                                     FormatFloat('0.000',ToTalLitros[3])+'|'+FormatoMoneda(ToTalLitros[3]*LPrecios[TComb[3]]);
+        TabCmnd[i].SwNuevo:=false;
+        TabCmnd[i].SwResp:=true;
+        AgregaLog('C '+LlenaStr(TabCmnd[i].Comando,'I',40,' ')+' Respuesta: '+TabCmnd[i].Respuesta);
+        Break;
+      end;
+    end;
 
     valor:=IfThen(xfolioCmnd>0, 'True', 'False');
 
