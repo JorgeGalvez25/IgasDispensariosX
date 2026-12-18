@@ -12,14 +12,19 @@ const
 
 type
   TSQLPReader = class(TService)
-    ServerSocket1: TServerSocket;
     pSerial: TApdComPort;
     Timer1: TTimer;
+    Timer2: TTimer;
+    ClientSocket1: TClientSocket;
     procedure ServiceExecute(Sender: TService);
-    procedure ServerSocket1ClientRead(Sender: TObject;
-      Socket: TCustomWinSocket);
     procedure pSerialTriggerAvail(CP: TObject; Count: Word);
     procedure Timer1Timer(Sender: TObject);
+    procedure Timer2Timer(Sender: TObject);
+    procedure ClientSocket1Connect(Sender: TObject; Socket: TCustomWinSocket);
+    procedure ClientSocket1Disconnect(Sender: TObject; Socket: TCustomWinSocket);
+    procedure ClientSocket1Error(Sender: TObject; Socket: TCustomWinSocket;
+      ErrorEvent: TErrorEvent; var ErrorCode: Integer);
+    procedure ClientSocket1Read(Sender: TObject; Socket: TCustomWinSocket);
   private
     { Private declarations }
     UltimoFlujo: string;         // ultimo FLUSTD o FLUACT aplicado
@@ -67,6 +72,9 @@ type
     TAdic31   :array[1..32] of real;
     TAdic32   :array[1..32] of real;
     TAdic33   :array[1..32] of real;    
+    conectado, respJson:Boolean;
+    rootJSON : TlkJSONbase;
+    horaAct:TDateTime; // ultima actividad recibida del bridge
   public
     ListaLog:TStringList;
     ListaLogPetRes:TStringList;
@@ -92,7 +100,8 @@ type
     function GetServiceController: TServiceController; override;
     procedure AgregaLog(lin:string);
     procedure AgregaLogPetRes(lin: string);
-    procedure Responder(socket:TCustomWinSocket;resp:string);
+    procedure Responder(resp:string);
+    procedure ReconectaBridge;
     function FechaHoraExtToStr(FechaHora:TDateTime):String;
     function IniciaPSerial(datosPuerto:string): string;
     procedure ComandoConsola(ss:string);
@@ -146,6 +155,10 @@ type
     function FluActOcupado: boolean;
     procedure ActivaFluActTodas;
     procedure GuardaLogComandos;
+    procedure ActualizaCampoJSON(xpos:Integer; campo:string; valor:Variant);
+    procedure AddPeticionJSON(const aFolio: Integer; const aResultado : string);
+    procedure SetEstadoJSON(const AEstado: Integer);
+    procedure ApplyTotalLitrosToJSON(const xpos: Integer; const TotalLitros: array of Real);
     { Public declarations }
   end;
 
@@ -296,7 +309,8 @@ begin
   try
     config:= TIniFile.Create(ExtractFilePath(ParamStr(0)) +'PDISPENSARIOS.ini');
     rutaLog:=config.ReadString('CONF','RutaLog','C:\ImagenCo');
-    ServerSocket1.Port:=config.ReadInteger('CONF','Puerto',1001);
+    ClientSocket1.Host:=ExtraeElemStrSep(config.ReadString('CONF','ServidorSocket','127.0.0.1:1004'), 1, ':');
+    ClientSocket1.Port:=StrToInt(ExtraeElemStrSep(config.ReadString('CONF','ServidorSocket','127.0.0.1:1004'), 2, ':'));
     licencia:=config.ReadString('CONF','Licencia','');
     GSentinelKey:=licencia;
     minutosLog:=StrToInt(config.ReadString('CONF','MinutosLog','0'));
@@ -304,7 +318,6 @@ begin
     ListaLog:=TStringList.Create;
     ListaLogPetRes:=TStringList.Create;
     Randomize;
-    ServerSocket1.Active:=True;
     detenido:=True;
     estado:=-1;
     SwComandoB:=false;
@@ -335,9 +348,15 @@ begin
     if not Licencia3Ok then
       ListaLog.Add('Datos Licencia CVL7 invalida: '+razonSocial+'-'+licAdic+'-'+BoolToStr(esLicTemporal)+'-'+DateToStr(fechaVenceLic));
 
+    // Con rootJSON creado Timer2 empieza a conectarse al bridge; el Estado -1 le indica a OpenGas que debe inicializar
+    rootJSON:=TlkJSONObject.Create;
+    SetEstadoJSON(estado);
+    respJson:=True;
+
     while not Terminated do
       ServiceThread.ProcessRequests(True);
-    ServerSocket1.Active := False;
+    conectado:=False;
+    ClientSocket1.Socket.Close;
   except
     on e:exception do begin
       ListaLog.Add('Error al iniciar servicio: '+e.Message);
@@ -346,175 +365,212 @@ begin
   end;
 end;
 
-procedure TSQLPReader.ServerSocket1ClientRead(Sender: TObject;
-  Socket: TCustomWinSocket);
-  var
-    mensaje,comando,checksum,parametro:string;
-    i:Integer;
-    chks_valido:Boolean;
-    metodoEnum:TMetodos;
+procedure TSQLPReader.Timer2Timer(Sender: TObject);
 begin
-  mensaje:=Socket.ReceiveText;
-
-  AgregaLogPetRes('R '+mensaje);
-
-  if (Length(mensaje)=1) and (StrToIntDef(mensaje,-99) in [0,1]) then begin
-    pSerial.Open:=mensaje='1';
-    Socket.SendText('1');
+  if (rootJSON = nil) or Terminated then
     Exit;
-  end;
-
-  if UpperCase(ExtraeElemStrSep(mensaje,1,'|'))='DISPENSERSX' then begin
+  try
     try
-      if NoElemStrSep(mensaje,'|')>=2 then begin
-
-        comando:=UpperCase(ExtraeElemStrSep(mensaje,2,'|'));
-
-        if NoElemStrSep(mensaje,'|')>2 then begin
-          for i:=3 to NoElemStrSep(mensaje,'|') do
-            parametro:=parametro+ExtraeElemStrSep(mensaje,i,'|')+'|';
-
-          if parametro[Length(parametro)]='|' then
-            Delete(parametro,Length(parametro),1);
+      Timer2.Enabled:=False;
+      if not conectado then begin
+        // Sin conexion horaAct marca el ultimo intento; se reintenta cada 3 segundos
+        if SecondsBetween(Now,horaAct)<3 then
+          Exit;
+        horaAct:=Now;
+        // Socket.Close libera el intento anterior aunque no haya llegado a conectarse
+        try
+          ClientSocket1.Socket.Close;
+        except
         end;
+        ClientSocket1.Active:=True;
+        Exit;
+      end;
 
-        metodoEnum := TMetodos(GetEnumValue(TypeInfo(TMetodos), comando+'_e'));
+      if SecondsBetween(Now,horaAct)>=5 then begin
+        ReconectaBridge;
+        Exit;
+      end;
 
-        case metodoEnum of
-          EJECCMND_e:
-            Socket.SendText('DISPENSERSX|EJECCMND|True|'+IntToStr(EjecutaComando(parametro))+'|');
-          FLUSTD_e:
-            Socket.SendText('DISPENSERSX|FLUSTD|'+FluStd(parametro));
-          FLUMIN_e:
-            Socket.SendText('DISPENSERSX|FLUMIN|'+FluMin);
-          FLUACT_e:
-            Socket.SendText('DISPENSERSX|FLUACT|'+FluAct(parametro));
-          RESPCMND_e:
-            Socket.SendText('DISPENSERSX|RESPCMND|'+RespuestaComando(parametro));
-        else
-          Socket.SendText('DISPENSERSX|'+comando+'|False|Comando desconocido|');
-        end;
-      end
+      if not respJson then
+        Responder('PING')
       else
-        Socket.SendText('DISPENSERSX|'+mensaje+'|False|Comando desconocido|');
+        Responder(TlkJSON.GenerateText(rootJSON));
+
+      if (estado>0) and (pSerial.Open) then
+        Timer1.Enabled:=True;
     except
       on e:Exception do begin
-        AgregaLogPetRes('Error ServerSocket1ClientRead: '+e.Message);
-        GuardarLogPetRes;
-        Socket.SendText('DISPENSERSX|'+comando+'|False|'+e.Message+'|');
+        AgregaLog('Error Timer2Timer: '+e.Message);
+        GuardarLog;
       end;
     end;
-  end
-  else begin
-    try
-      for i:=1 to Length(mensaje) do begin
-        if mensaje[i]=#2 then begin
-          mensaje:=Copy(mensaje,i+1,Length(mensaje));
-          Break;
-        end;
-      end;
-      for i:=Length(mensaje) downto 1 do begin
-        if mensaje[i]=#3 then begin
-          checksum:=Copy(mensaje,i+1,4);
-          mensaje:=Copy(mensaje,1,i-1);
-          Break;
-        end;
-      end;
-      chks_valido:=checksum=CRC16(mensaje);
-      if mensaje[1]='|' then
-        Delete(mensaje,1,1);
-      if mensaje[Length(mensaje)]='|' then
-        Delete(mensaje,Length(mensaje),1);
-      if NoElemStrSep(mensaje,'|')>=2 then begin
-        if UpperCase(ExtraeElemStrSep(mensaje,1,'|'))<>'DISPENSERS' then begin
-          Responder(Socket,'DISPENSERS|False|Este servicio solo procesa solicitudes de dispensarios|');
-          Exit;
-        end;
+  finally
+    Timer2.Enabled := (not conectado) or (estado<=0) or (not pSerial.Open);
+  end;
+end;
 
-        comando:=UpperCase(ExtraeElemStrSep(mensaje,2,'|'));
+procedure TSQLPReader.ClientSocket1Connect(Sender: TObject;
+  Socket: TCustomWinSocket);
+begin
+  conectado:=True;
+  horaAct:=Now;
+  AgregaLog('Conectado al bridge '+ClientSocket1.Host+':'+IntToStr(ClientSocket1.Port));
+end;
 
-        if not chks_valido then begin
-          Responder(Socket,'DISPENSERS|'+comando+'|False|Checksum invalido|');
-          Exit;
+procedure TSQLPReader.ClientSocket1Disconnect(Sender: TObject;
+  Socket: TCustomWinSocket);
+begin
+  if conectado then
+    ReconectaBridge;
+end;
+
+procedure TSQLPReader.ClientSocket1Error(Sender: TObject;
+  Socket: TCustomWinSocket; ErrorEvent: TErrorEvent;
+  var ErrorCode: Integer);
+begin
+  if conectado then
+    AgregaLog('Error de socket con el bridge: '+IntToStr(ErrorCode));
+  ErrorCode:=0;
+  conectado:=False;
+  Timer2.Enabled:=True;
+end;
+
+// Marca la conexion como perdida; Timer2 la restablece. El poleo del dispensario sigue activo
+procedure TSQLPReader.ReconectaBridge;
+begin
+  AgregaLog('Se perdio la comunicacion con el bridge, se reconecta');
+  conectado:=False;
+  Timer2.Enabled:=True;
+end;
+
+procedure TSQLPReader.ClientSocket1Read(Sender: TObject;
+  Socket: TCustomWinSocket);
+  var
+    mensaje,comando,parametro:string;
+    i,folio:Integer;
+    metodoEnum:TMetodos;
+begin
+  folio:=0;
+  try
+    horaAct:=Now;
+    mensaje:=Socket.ReceiveText;
+    if mensaje='' then
+      Exit;
+    AgregaLogPetRes('R '+mensaje);
+
+    // Formato: folio|DISPENSERS|comando|parametros (o DISPENSERSX)
+    folio:=StrToIntDef(ExtraeElemStrSep(mensaje,1,'|'),0);
+    comando:=UpperCase(ExtraeElemStrSep(mensaje,3,'|'));
+
+    if (Length(comando)=1) and (StrToIntDef(comando,-99) in [0,1]) then begin
+      if comando='1' then begin
+        if not pSerial.Open then
+          pSerial.Open:=True;
+        NumPaso:=0;
+        SwEsperaRsp:=False;
+        ContEspera1:=0;
+        LineaBuff:='';
+        // Timer2 solo se apaga cuando Timer1 toma el envio del JSON
+        if estado>0 then begin
+          Timer1.Enabled:=True;
+          Timer2.Enabled:=False;
         end;
-
-        if NoElemStrSep(mensaje,'|')>2 then begin
-          for i:=3 to NoElemStrSep(mensaje,'|') do
-            parametro:=parametro+ExtraeElemStrSep(mensaje,i,'|')+'|';
-
-          if parametro[Length(parametro)]='|' then
-            Delete(parametro,Length(parametro),1);
-        end;
-
-        metodoEnum := TMetodos(GetEnumValue(TypeInfo(TMetodos), comando+'_e'));
-
-        case metodoEnum of
-          NOTHING_e:
-            Responder(Socket, 'DISPENSERS|NOTHING|True|');
-          INITIALIZE_e:
-            Responder(Socket, 'DISPENSERS|INITIALIZE|'+Inicializar(parametro));
-          PARAMETERS_e:
-            Responder(Socket, 'DISPENSERS|PARAMETERS|True|');
-          LOGIN_e:
-            Responder(Socket, 'DISPENSERS|LOGIN|'+Login(parametro));
-          LOGOUT_e:
-            Responder(Socket, 'DISPENSERS|LOGOUT|'+Logout);
-          PRICES_e:
-            Responder(Socket, 'DISPENSERS|PRICES|'+IniciaPrecios(parametro));
-          AUTHORIZE_e:
-            Responder(Socket, 'DISPENSERS|AUTHORIZE|'+AutorizarVenta(parametro));
-          STOP_e:
-            Responder(Socket, 'DISPENSERS|STOP|'+DetenerVenta(parametro));
-          START_e:
-            Responder(Socket, 'DISPENSERS|START|'+ReanudarVenta(parametro));
-          SELFSERVICE_e:
-            Responder(Socket, 'DISPENSERS|SELFSERVICE|'+ActivaModoPrepago(parametro));
-          FULLSERVICE_e:
-            Responder(Socket, 'DISPENSERS|FULLSERVICE|'+DesactivaModoPrepago(parametro));
-          BLOCK_e:
-            Responder(Socket, 'DISPENSERS|BLOCK|'+Bloquear(parametro));
-          UNBLOCK_e:
-            Responder(Socket, 'DISPENSERS|UNBLOCK|'+Desbloquear(parametro));
-          PAYMENT_e:
-            Responder(Socket, 'DISPENSERS|PAYMENT|'+FinVenta(parametro));
-          TRANSACTION_e:
-            Responder(Socket, 'DISPENSERS|TRANSACTION|'+TransaccionPosCarga(parametro));
-          STATUS_e:
-            Responder(Socket, 'DISPENSERS|STATUS|'+EstadoPosiciones(parametro));
-          TOTALS_e:
-            Responder(Socket, 'DISPENSERS|TOTALS|'+TotalesBomba(parametro));
-          HALT_e:
-            Responder(Socket, 'DISPENSERS|HALT|'+Detener);
-          RUN_e:
-            Responder(Socket, 'DISPENSERS|RUN|'+Iniciar);
-          SHUTDOWN_e:
-            Responder(Socket, 'DISPENSERS|SHUTDOWN|'+Shutdown);
-          TERMINATE_e:
-            Responder(Socket, 'DISPENSERS|TERMINATE|'+Terminar);
-          STATE_e:
-            Responder(Socket, 'DISPENSERS|STATE|'+ObtenerEstado);
-          TRACE_e:
-            Responder(Socket, 'DISPENSERS|TRACE|'+GuardarLog);
-          SAVELOGREQ_e:
-            Responder(Socket, 'DISPENSERS|SAVELOGREQ|'+GuardarLogPetRes);
-          RESPCMND_e:
-            Responder(Socket, 'DISPENSERS|RESPCMND|'+RespuestaComando(parametro));
-          LOG_e:
-            Socket.SendText('DISPENSERS|LOG|'+ObtenerLog(StrToIntDef(parametro, 0)));
-          LOGREQ_e:
-            Socket.SendText('DISPENSERS|LOGREQ|'+ObtenerLogPetRes(StrToIntDef(parametro, 0)));
-        else
-          Responder(Socket, 'DISPENSERS|'+comando+'|False|Comando desconocido|');
-        end;
+        AddPeticionJSON(folio,'1');
+        Responder(TlkJSON.GenerateText(rootJSON));
       end
-      else
-        Responder(Socket,'DISPENSERS|'+mensaje+'|False|Comando desconocido|');
-    except
-      on e:Exception do begin
-        AgregaLogPetRes('Error: '+e.Message);
-        GuardarLogPetRes;
-        Responder(Socket,'DISPENSERS|'+comando+'|False|'+e.Message+'|');
+      else begin
+        if pSerial.Open then
+          pSerial.Open:=False;
+        Timer1.Enabled:=False;
+        AddPeticionJSON(folio,'1');
+        Responder(TlkJSON.GenerateText(rootJSON));
+        respJson:=False;
+        Timer2.Enabled:=True;
       end;
+      Exit;
+    end;
+
+    if NoElemStrSep(mensaje,'|')>3 then begin
+      for i:=4 to NoElemStrSep(mensaje,'|') do
+        parametro:=parametro+ExtraeElemStrSep(mensaje,i,'|')+'|';
+
+      if parametro[Length(parametro)]='|' then
+        Delete(parametro,Length(parametro),1);
+    end;
+
+    metodoEnum := TMetodos(GetEnumValue(TypeInfo(TMetodos), comando+'_e'));
+
+    case metodoEnum of
+      NOTHING_e:
+        AddPeticionJSON(folio, 'True|');
+      INITIALIZE_e:
+        AddPeticionJSON(folio, Inicializar(parametro));
+      PARAMETERS_e:
+        AddPeticionJSON(folio, 'True|');
+      LOGIN_e:
+        AddPeticionJSON(folio, Login(parametro));
+      LOGOUT_e:
+        AddPeticionJSON(folio, Logout);
+      PRICES_e:
+        AddPeticionJSON(folio, IniciaPrecios(parametro));
+      AUTHORIZE_e:
+        AddPeticionJSON(folio, AutorizarVenta(parametro));
+      STOP_e:
+        AddPeticionJSON(folio, DetenerVenta(parametro));
+      START_e:
+        AddPeticionJSON(folio, ReanudarVenta(parametro));
+      SELFSERVICE_e:
+        AddPeticionJSON(folio, ActivaModoPrepago(parametro));
+      FULLSERVICE_e:
+        AddPeticionJSON(folio, DesactivaModoPrepago(parametro));
+      BLOCK_e:
+        AddPeticionJSON(folio, Bloquear(parametro));
+      UNBLOCK_e:
+        AddPeticionJSON(folio, Desbloquear(parametro));
+      PAYMENT_e:
+        AddPeticionJSON(folio, FinVenta(parametro));
+      TRANSACTION_e:
+        AddPeticionJSON(folio, TransaccionPosCarga(parametro));
+      STATUS_e:
+        AddPeticionJSON(folio, EstadoPosiciones(parametro));
+      TOTALS_e:
+        AddPeticionJSON(folio, TotalesBomba(parametro));
+      HALT_e:
+        AddPeticionJSON(folio, Detener);
+      RUN_e:
+        AddPeticionJSON(folio, Iniciar);
+      SHUTDOWN_e:
+        AddPeticionJSON(folio, Shutdown);
+      TERMINATE_e:
+        AddPeticionJSON(folio, Terminar);
+      STATE_e:
+        AddPeticionJSON(folio, ObtenerEstado);
+      TRACE_e:
+        AddPeticionJSON(folio, GuardarLog);
+      SAVELOGREQ_e:
+        AddPeticionJSON(folio, GuardarLogPetRes);
+      RESPCMND_e:
+        AddPeticionJSON(folio, RespuestaComando(parametro));
+      LOG_e:
+        AddPeticionJSON(folio, ObtenerLog(StrToIntDef(parametro, 0)));
+      LOGREQ_e:
+        AddPeticionJSON(folio, ObtenerLogPetRes(StrToIntDef(parametro, 0)));
+      EJECCMND_e:
+        AddPeticionJSON(folio, 'True|'+IntToStr(EjecutaComando(parametro))+'|');
+      FLUSTD_e:
+        AddPeticionJSON(folio, FluStd(parametro));
+      FLUMIN_e:
+        AddPeticionJSON(folio, FluMin);
+      FLUACT_e:
+        AddPeticionJSON(folio, FluAct(parametro));
+    else
+      AddPeticionJSON(folio, 'False|Comando desconocido|');
+    end;
+  except
+    on e:Exception do begin
+      AgregaLogPetRes('Error ClientSocket1Read: '+e.Message);
+      GuardarLogPetRes;
+      AddPeticionJSON(folio, 'False|'+e.Message+'|');
     end;
   end;
 end;
@@ -559,10 +615,124 @@ begin
   ListaLogPetRes.Add(lin2);
 end;
 
-procedure TSQLPReader.Responder(socket: TCustomWinSocket; resp: string);
+procedure TSQLPReader.Responder(resp: string);
 begin
-  socket.SendText(#1#2+resp+#3+CRC16(resp)+#23);
-  AgregaLogPetRes('E '+#1#2+resp+#3+CRC16(resp)+#23);
+  try
+    ClientSocket1.Socket.SendText(resp);
+    AgregaLogPetRes('E '+resp);
+  except
+    on e:Exception do begin
+      AgregaLogPetRes('Error Responder: '+e.Message);
+      ReconectaBridge;
+    end;
+  end;
+end;
+
+procedure TSQLPReader.ActualizaCampoJSON(xpos: Integer;
+  campo: string; valor: Variant);
+var
+  posArr : TlkJSONlist;
+  posObj : TlkJSONObject;
+  field  : TlkJSONbase;
+  i      : Integer;
+begin
+  try
+    posArr := TlkJSONlist(rootJSON.Field['PosCarga']);
+    if posArr = nil then
+      Exit;
+
+    for i := 0 to posArr.Count - 1 do begin
+      posObj := TlkJSONObject(posArr.Child[i]);
+      if (posObj <> nil) and (posObj.Field['DispenserId'] <> nil) and (posObj.Field['DispenserId'].Value = xpos) then begin
+        field := posObj.Field[campo];
+        if field <> nil then
+          field.Value := valor;
+        Exit;
+      end;
+    end;
+  except
+    on e:Exception do
+      AgregaLog('Error ActualizaCampoJSON: '+e.Message);
+  end;
+end;
+
+procedure TSQLPReader.SetEstadoJSON(const AEstado: Integer);
+var
+  estadoNode: TlkJSONbase;
+begin
+  estadoNode := rootJSON.Field['Estado'];
+
+  if Assigned(estadoNode) then
+    estadoNode.Value := AEstado
+  else
+    TlkJSONObject(rootJSON).Add('Estado', TlkJSONnumber.Generate(AEstado));
+end;
+
+procedure TSQLPReader.AddPeticionJSON(const aFolio: Integer;
+  const aResultado: string);
+var
+  petArr : TlkJSONlist;
+  petObj : TlkJSONObject;
+begin
+  try
+    // Folio 0: NOTHING del bridge, no se reporta
+    if aFolio <= 0 then
+      Exit;
+
+    petArr := TlkJSONlist(rootJSON.Field['Peticiones']);
+    if petArr = nil then begin
+      petArr := TlkJSONlist.Create;
+      TlkJSONobject(rootJSON).Add('Peticiones', petArr);
+    end;
+
+    while petArr.Count >= 2 do
+      petArr.Delete(0);
+
+    petObj := TlkJSONObject.Create;
+    petObj.Add('Folio',     aFolio);
+    petObj.Add('Resultado', aResultado);
+
+    petArr.Add(petObj);
+    respJson:=True;
+  except
+    on e:Exception do
+      AgregaLog('Error AddPeticionJSON: '+e.Message);
+  end;
+end;
+
+procedure TSQLPReader.ApplyTotalLitrosToJSON(const xpos: Integer;
+  const TotalLitros: array of Real);
+var
+  posArr    : TlkJSONlist;
+  hosesArr  : TlkJSONlist;
+  posObj    : TlkJSONObject;
+  totalNode : TlkJSONbase;
+  i, j      : Integer;
+begin
+  try
+    posArr := TlkJSONlist(rootJSON.Field['PosCarga']);
+    if posArr = nil then
+      Exit;
+
+    for i := 0 to posArr.Count - 1 do begin
+      posObj := TlkJSONObject(posArr.Child[i]);
+      if (posObj <> nil) and (posObj.Field['DispenserId'] <> nil) and (posObj.Field['DispenserId'].Value = xpos) then begin
+        hosesArr := TlkJSONlist(posObj.Field['Hoses']);
+        if hosesArr <> nil then
+          for j := 0 to hosesArr.Count - 1 do begin
+            if j > High(TotalLitros) then
+              Break;
+            totalNode := hosesArr.Child[j].Field['Total'];
+            if totalNode <> nil then
+              totalNode.Value := TotalLitros[j];
+          end;
+        Exit;
+      end;
+    end;
+  except
+    on e:Exception do
+      AgregaLog('Error ApplyTotalLitrosToJSON: '+e.Message);
+  end;
 end;
 
 function TSQLPReader.FechaHoraExtToStr(FechaHora: TDateTime): String;
@@ -800,6 +970,7 @@ begin
                  estatus:=StrToIntDef(ss[xpos],0);
                  if estatus<>1 then
                    SwTotalesLeidos:=False;
+                 ActualizaCampoJSON(xpos, 'Estatus', estatus);
                  if (estatus=0)and(SwActivo) then begin
                    if (estatusant in [1..10]) then
                      ContDA:=0
@@ -1073,6 +1244,9 @@ begin
              // GUARDA VALORES DE DISPENSARIOS CARGANDO
              lin:='';xestado:='';xmodo:='';
              for xpos:=1 to MaxPosCarga do with TPosCarga[xpos] do begin
+               ActualizaCampoJSON(xpos, 'Volumen', volumen);
+               ActualizaCampoJSON(xpos, 'Precio', precio);
+               ActualizaCampoJSON(xpos, 'Importe', importe);
                xmodo:=xmodo+ModoOpera[1];
                if not SwDesHabilitado then begin
                  case estatus of
@@ -1227,6 +1401,14 @@ begin
                          if ExtraeElemStrSep(LigaCombs,1,':')=IntToStr(CombActual) then
                            CombActual:=StrToInt(ExtraeElemStrSep(LigaCombs,2,':'));
                        end;
+
+                       ActualizaCampoJSON(xpos, 'Volumen', volumen);
+                       ActualizaCampoJSON(xpos, 'Precio', precio);
+                       ActualizaCampoJSON(xpos, 'Importe', importe);
+                       ActualizaCampoJSON(xpos, 'Combustible', CombActual);
+                       ActualizaCampoJSON(xpos, 'Manguera', MangActual);
+                       ActualizaCampoJSON(xpos, 'HoraOcc', FormatDateTime('yyyy-mm-dd',now)+'T'+FormatDateTime('hh:nn',now));
+
                        if (TPosCarga[xpos].finventa=0) then begin
                          if Estatus=3 then begin // EOTS
                            TPosCarga[xpos].finventa:=0;
@@ -1280,6 +1462,7 @@ begin
                      end;
                    end;
                  end;
+                 ApplyTotalLitrosToJSON(xpos,TotalLitros);
                  SwTotalesLeidos:=True;
                  for i:=1 to nocomb do if SwTotales[i] then
                    SwTotalesLeidos:=False;
@@ -1299,6 +1482,7 @@ begin
                    SwTotales[i]:=false;
                    TotalLitros[i]:=StrToFloat(copy(lin,6,10))/100;
                  end;
+                 ApplyTotalLitrosToJSON(xpos,TotalLitros);
                  SwTotalesLeidos:=True;
                  for i:=1 to nocomb do if SwTotales[i] then
                    SwTotalesLeidos:=False;
@@ -2316,6 +2500,10 @@ var
   existe:boolean;
   mangueras:TlkJSONbase;
   cPos,cMang:string;
+  posArr   : TlkJSONlist;
+  posObj   : TlkJSONObject;
+  hosesArr : TlkJSONlist;
+  hoseObj  : TlkJSONObject;
 begin
   try
     if not detenido then begin
@@ -2364,6 +2552,16 @@ begin
       HoraPresetFluAct:=0;
     end;
 
+    // Se reutiliza el nodo PosCarga para no duplicarlo al reinicializar
+    posArr := TlkJSONlist(rootJSON.Field['PosCarga']);
+    if posArr = nil then begin
+      posArr := TlkJSONlist.Create;
+      TlkJSONobject(rootJSON).Add('PosCarga', posArr);
+    end
+    else
+      while posArr.Count>0 do
+        posArr.Delete(0);
+
     for i:=0 to posiciones.Count-1 do begin
       xpos:=posiciones.Child[i].Field['DispenserId'].Value;
       if xpos>MaxPosCarga then
@@ -2375,6 +2573,17 @@ begin
         existe:=false;
         ModoOpera:='Prepago';
         esDiesel:=False;
+
+        posObj := TlkJSONObject.Create;
+        posObj.Add('DispenserId', xpos);
+        posObj.Add('HoraOcc', FormatDateTime('yyyy-mm-dd',HoraOcc)+'T'+FormatDateTime('hh:nn',HoraOcc));
+        posObj.Add('Manguera', 0);
+        posObj.Add('Combustible', 0);
+        posObj.Add('Estatus', 0);
+        posObj.Add('Importe', 0);
+        posObj.Add('Volumen', 0);
+        posObj.Add('Precio', 0);
+        hosesArr := TlkJSONlist.Create;
 
         mangueras:=posiciones.Child[i].Field['Hoses'];
         for j:=0 to mangueras.Count-1 do begin
@@ -2402,8 +2611,16 @@ begin
               TPosx[NoComb]:=1;
             TMapa[NoComb]:='X'+IntToClaveNum(xpos,2)+IntToStr(xcomb)+IntToStr(conPosicion);
             SwMapea[NoComb]:=not SwMapOff;
+
+            hoseObj := TlkJSONObject.Create;
+            hoseObj.Add('HoseId', TMang[NoComb]);
+            hoseObj.Add('ProductId', xcomb);
+            hoseObj.Add('Total', 0);
+            hosesArr.Add(hoseObj);
           end;
         end;
+        posObj.Add('Hoses', hosesArr);
+        posArr.Add(posObj);
       end;
     end;
   except
@@ -2589,6 +2806,7 @@ var ss:string;
 //    i:integer;
 begin
   try
+  try
     if NumPaso>4 then
       NumPaso:=0;    
     if NumPaso>1 then begin
@@ -2642,6 +2860,15 @@ begin
     ComandoConsola(ss);
   except
     AgregaLog('ERROR TIMER1');
+  end;
+  finally
+    // Con el proceso corriendo el JSON se envia en cada ciclo; sin respuesta del bridge en 5 s se reconecta
+    if conectado then begin
+      if SecondsBetween(Now,horaAct)>=5 then
+        ReconectaBridge
+      else
+        Responder(TlkJSON.GenerateText(rootJSON));
+    end;
   end;
 end;
 
@@ -2759,8 +2986,10 @@ begin
     if not detenido then begin
       pSerial.Open:=False;
       Timer1.Enabled:=False;
+      Timer2.Enabled:=True;
       detenido:=True;
       estado:=0;
+      SetEstadoJSON(estado);
       Result:='True|';
     end
     else
@@ -2818,9 +3047,11 @@ begin
 
     detenido:=False;
     estado:=1;
+    SetEstadoJSON(estado);
     for xpos:=1 to MaxPosCarga do
       TPosCarga[xpos].SwTotalesLeidos:=False;
     Timer1.Enabled:=True;
+    Timer2.Enabled:=False;
     numPaso:=0;
 
     if ConfAdic<>'' then
@@ -3106,6 +3337,7 @@ begin
 
     PreciosInicio:=False;
     estado:=0;
+    SetEstadoJSON(estado);
     Result:='True|';
   except
     on e:Exception do
@@ -3135,6 +3367,8 @@ begin
     LPrecios[i]:=0;
   detenido:=True;
   estado:=-1;
+  SetEstadoJSON(estado);
+  Timer2.Enabled:=True;
 end;
 
 function TSQLPReader.Terminar: string;
@@ -3149,6 +3383,8 @@ begin
     LPrecios[3]:=0;
     LPrecios[4]:=0;
     estado:=-1;
+    SetEstadoJSON(estado);
+    Timer2.Enabled:=True;
     Result:='True|';
   end;
 end;
@@ -3262,14 +3498,14 @@ function TSQLPReader.FluMin: string;
 begin
   if Licencia3Ok then begin
     try
-      Result:='True|'+IntToStr(EjecutaComando('FLUMIN'));
+      Result:='True|'+IntToStr(EjecutaComando('FLUMIN'))+'|';
     except
       on e:Exception do
-        Result:='False|Error FLUMIN: '+e.Message;
+        Result:='False|Error FLUMIN: '+e.Message+'|';
     end;
   end
   else
-    Result:='False|Licencia CVL7 invalida';
+    Result:='False|Licencia CVL7 invalida|';
 end;
 
 function TSQLPReader.FluStd(msj: string): string;
